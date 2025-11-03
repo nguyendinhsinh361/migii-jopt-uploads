@@ -4,7 +4,7 @@
  */
 
 // Initialize
-const uploader = new FileUploader('http://localhost:8000');
+const uploader = new FileUploader();
 let selectedFiles = [];
 let uploadHistory = JSON.parse(localStorage.getItem('uploadHistory') || '[]');
 let currentMode = 'single';
@@ -189,100 +189,53 @@ async function startUpload() {
     progressSection.style.display = 'block';
     statusMessages.innerHTML = '';
 
-    if (selectedFiles.length === 1) {
-        // Single file upload
-        await uploadSingleFile(selectedFiles[0]);
-    } else {
-        // Multiple files upload
-        await uploadMultipleFiles(selectedFiles);
-    }
-
-    // Reset
-    selectedFiles = [];
-    updateSelectedFilesUI();
-    fileInput.value = '';
-    uploadBtn.disabled = true;
-}
-
-/**
- * Upload single file
- */
-async function uploadSingleFile(file) {
     const uploadStart = Date.now();
 
     try {
-        const result = await uploader.upload(file, (progress) => {
+        const result = await uploader.upload(selectedFiles, (progress) => {
             updateProgress(progress);
         });
 
         const uploadTime = (Date.now() - uploadStart) / 1000;
         
-        // Add to history
-        addToHistory({
-            filename: file.name,
-            size: file.size,
-            status: 'success',
-            timestamp: Date.now(),
-            uploadTime: uploadTime,
-            speed: file.size / uploadTime
-        });
-
-        showStatus('success', `✅ ${file.name} uploaded successfully!`);
-        updateStats();
-
-    } catch (error) {
-        addToHistory({
-            filename: file.name,
-            size: file.size,
-            status: 'failed',
-            timestamp: Date.now(),
-            error: error.message
-        });
-
-        showStatus('error', `❌ Failed to upload ${file.name}: ${error.message}`);
-        updateStats();
-    } finally {
-        setTimeout(() => {
-            progressSection.style.display = 'none';
-            resetProgress();
-        }, 2000);
-    }
-}
-
-/**
- * Upload multiple files
- */
-async function uploadMultipleFiles(files) {
-    let completed = 0;
-    const total = files.length;
-
-    for (const file of files) {
-        const uploadStart = Date.now();
-
-        try {
-            await uploader.upload(file, (progress) => {
-                const overallProgress = {
-                    percent: Math.round(((completed + (progress.percent / 100)) / total) * 100),
-                    speed: progress.speed,
-                    eta: progress.eta
-                };
-                updateProgress(overallProgress);
-            });
-
-            const uploadTime = (Date.now() - uploadStart) / 1000;
-
+        // Xử lý kết quả
+        if (selectedFiles.length === 1) {
+            // Single file upload
             addToHistory({
-                filename: file.name,
-                size: file.size,
+                filename: selectedFiles[0].name,
+                size: selectedFiles[0].size,
                 status: 'success',
                 timestamp: Date.now(),
                 uploadTime: uploadTime,
-                speed: file.size / uploadTime
+                speed: selectedFiles[0].size / uploadTime
             });
 
-            showStatus('success', `✅ ${file.name} uploaded (${completed + 1}/${total})`);
+            showStatus('success', `✅ ${selectedFiles[0].name} uploaded successfully!`);
+        } else {
+            // Multiple files upload
+            result.results.forEach(fileResult => {
+                addToHistory({
+                    filename: fileResult.filename,
+                    size: fileResult.size || 0,
+                    status: fileResult.success ? 'success' : 'failed',
+                    timestamp: Date.now(),
+                    uploadTime: uploadTime,
+                    speed: fileResult.success ? (fileResult.size / uploadTime) : 0,
+                    error: fileResult.error
+                });
 
-        } catch (error) {
+                if (fileResult.success) {
+                    showStatus('success', `✅ ${fileResult.filename} uploaded successfully!`);
+                } else {
+                    showStatus('error', `❌ ${fileResult.filename}: ${fileResult.error}`);
+                }
+            });
+        }
+
+        updateStats();
+
+    } catch (error) {
+        selectedFiles.forEach(file => {
             addToHistory({
                 filename: file.name,
                 size: file.size,
@@ -290,19 +243,22 @@ async function uploadMultipleFiles(files) {
                 timestamp: Date.now(),
                 error: error.message
             });
+        });
 
-            showStatus('error', `❌ Failed: ${file.name}`);
-        }
-
-        completed++;
+        showStatus('error', `❌ Upload failed: ${error.message}`);
+        updateStats();
+    } finally {
+        // Reset
+        setTimeout(() => {
+            progressSection.style.display = 'none';
+            resetProgress();
+        }, 2000);
+        
+        selectedFiles = [];
+        updateSelectedFilesUI();
+        fileInput.value = '';
+        uploadBtn.disabled = true;
     }
-
-    updateStats();
-    
-    setTimeout(() => {
-        progressSection.style.display = 'none';
-        resetProgress();
-    }, 2000);
 }
 
 /**

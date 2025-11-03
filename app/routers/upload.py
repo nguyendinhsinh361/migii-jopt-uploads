@@ -1,28 +1,46 @@
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import JSONResponse
-from typing import Optional
-import uuid
+from typing import List, Optional
+import time
 from app.services.file_service import FileService
+from app.services.history_service import history_service
 from app.config import settings
 
 router = APIRouter(prefix="/upload", tags=["upload"])
 
 
-@router.post("/simple")
-async def simple_upload(
+@router.post("/single")
+async def upload_single_file(
+    request: Request,
     file: UploadFile = File(...),
     description: Optional[str] = Form(None)
 ):
     """
-    Upload file đơn giản - phù hợp cho file nhỏ (< 50MB)
+    Upload một file duy nhất
+    Tự động xử lý chunked upload nếu file lớn (>50MB)
+    Lưu lịch sử vào file JSON
     """
+    upload_start = time.time()
+    
     try:
         # Validate file size
-        file.file.seek(0, 2)  # Di chuyển con trỏ đến cuối file
-        file_size = file.file.tell()  # Lấy vị trí = kích thước
-        file.file.seek(0)  # Reset về đầu file
+        file.file.seek(0, 2)
+        file_size = file.file.tell()
+        file.file.seek(0)
         
         if file_size > settings.MAX_FILE_SIZE:
+            # Lưu lịch sử failed
+            await history_service.add_upload(
+                filename=file.filename,
+                original_filename=file.filename,
+                file_size=file_size,
+                file_path="",
+                status="failed",
+                error=f"File too large. Maximum: {settings.MAX_FILE_SIZE / (1024*1024)}MB",
+                description=description,
+                ip_address=request.client.host if request.client else None
+            )
+            
             raise HTTPException(
                 status_code=413,
                 detail=f"File too large. Maximum size: {settings.MAX_FILE_SIZE / (1024*1024)}MB"
@@ -30,96 +48,259 @@ async def simple_upload(
         
         # Validate extension
         if not FileService.validate_file_extension(file.filename):
+            # Lưu lịch sử failed
+            await history_service.add_upload(
+                filename=file.filename,
+                original_filename=file.filename,
+                file_size=file_size,
+                file_path="",
+                status="failed",
+                error="File extension not allowed",
+                description=description,
+                ip_address=request.client.host if request.client else None
+            )
+            
             raise HTTPException(
                 status_code=400,
                 detail=f"File extension not allowed"
             )
         
-        # Lưu file
+        # Lưu file (tự động xử lý chunked nếu cần)
         file_path = await FileService.save_complete_file(file)
+        
+        # Tính thời gian upload
+        upload_time = time.time() - upload_start
+        
+        # Lưu lịch sử success
+        history_record = await history_service.add_upload(
+            filename=file_path.name,
+            original_filename=file.filename,
+            file_size=file_size,
+            file_path=str(file_path),
+            status="success",
+            description=description,
+            upload_time=upload_time,
+            ip_address=request.client.host if request.client else None
+        )
         
         return JSONResponse(
             status_code=200,
             content={
+                "success": True,
                 "message": "File uploaded successfully",
                 "filename": file.filename,
                 "size": file_size,
+                "size_mb": round(file_size / (1024 * 1024), 2),
                 "path": str(file_path),
-                "description": description
+                "description": description,
+                "upload_time": round(upload_time, 2),
+                "history_id": history_record["id"]
             }
         )
     
+    except HTTPException:
+        raise
     except Exception as e:
+        # Lưu lịch sử failed
+        await history_service.add_upload(
+            filename=file.filename,
+            original_filename=file.filename,
+            file_size=file_size if 'file_size' in locals() else 0,
+            file_path="",
+            status="failed",
+            error=str(e),
+            description=description,
+            ip_address=request.client.host if request.client else None
+        )
+        
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/chunk/init")
-async def init_chunked_upload(
-    filename: str = Form(...),
-    total_size: int = Form(...),
-    total_chunks: int = Form(...)
+@router.post("/multiple")
+async def upload_multiple_files(
+    request: Request,
+    files: List[UploadFile] = File(...)
 ):
     """
-    Bước 1: Khởi tạo upload theo chunks
-    Client gọi endpoint này trước khi upload
+    Upload nhiều files cùng lúc
+    Tự động xử lý chunked upload cho từng file nếu cần
+    Lưu lịch sử vào file JSON
     """
+    upload_start = time.time()
+    
     try:
-        # Validate
-        if total_size > settings.MAX_FILE_SIZE:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File too large. Maximum: {settings.MAX_FILE_SIZE / (1024*1024)}MB"
-            )
-        
-        if not FileService.validate_file_extension(filename):
+        if not files:
             raise HTTPException(
                 status_code=400,
-                detail="File extension not allowed"
+                detail="No files provided"
             )
         
-        # Tạo upload_id unique
-        upload_id = str(uuid.uuid4())
+        results = []
+        history_records = []
+        total_size = 0
+        
+        for file in files:
+            file_upload_start = time.time()
+            
+            try:
+                # Validate file size
+                file.file.seek(0, 2)
+                file_size = file.file.tell()
+                file.file.seek(0)
+                
+                if file_size > settings.MAX_FILE_SIZE:
+                    error_msg = f"File too large. Maximum: {settings.MAX_FILE_SIZE / (1024*1024)}MB"
+                    
+                    results.append({
+                        "filename": file.filename,
+                        "success": False,
+                        "error": error_msg
+                    })
+                    
+                    # Lưu lịch sử failed
+                    history_records.append({
+                        "filename": file.filename,
+                        "original_filename": file.filename,
+                        "file_size": file_size,
+                        "file_path": "",
+                        "status": "failed",
+                        "error": error_msg,
+                        "ip_address": request.client.host if request.client else None
+                    })
+                    
+                    continue
+                
+                # Validate extension
+                if not FileService.validate_file_extension(file.filename):
+                    error_msg = "File extension not allowed"
+                    
+                    results.append({
+                        "filename": file.filename,
+                        "success": False,
+                        "error": error_msg
+                    })
+                    
+                    # Lưu lịch sử failed
+                    history_records.append({
+                        "filename": file.filename,
+                        "original_filename": file.filename,
+                        "file_size": file_size,
+                        "file_path": "",
+                        "status": "failed",
+                        "error": error_msg,
+                        "ip_address": request.client.host if request.client else None
+                    })
+                    
+                    continue
+                
+                # Lưu file
+                file_path = await FileService.save_complete_file(file)
+                file_upload_time = time.time() - file_upload_start
+                
+                results.append({
+                    "filename": file.filename,
+                    "success": True,
+                    "size": file_size,
+                    "size_mb": round(file_size / (1024 * 1024), 2),
+                    "path": str(file_path),
+                    "upload_time": round(file_upload_time, 2)
+                })
+                
+                # Lưu lịch sử success
+                history_records.append({
+                    "filename": file_path.name,
+                    "original_filename": file.filename,
+                    "file_size": file_size,
+                    "file_path": str(file_path),
+                    "status": "success",
+                    "upload_time": file_upload_time,
+                    "ip_address": request.client.host if request.client else None
+                })
+                
+                total_size += file_size
+                
+            except Exception as e:
+                error_msg = str(e)
+                
+                results.append({
+                    "filename": file.filename,
+                    "success": False,
+                    "error": error_msg
+                })
+                
+                # Lưu lịch sử failed
+                history_records.append({
+                    "filename": file.filename,
+                    "original_filename": file.filename,
+                    "file_size": file_size if 'file_size' in locals() else 0,
+                    "file_path": "",
+                    "status": "failed",
+                    "error": error_msg,
+                    "ip_address": request.client.host if request.client else None
+                })
+        
+        # Lưu tất cả lịch sử cùng lúc
+        saved_records = await history_service.add_multiple_uploads(history_records)
+        
+        # Tính toán thống kê
+        total_upload_time = time.time() - upload_start
+        success_count = sum(1 for r in results if r.get("success"))
+        failed_count = len(results) - success_count
         
         return JSONResponse(
             status_code=200,
             content={
-                "upload_id": upload_id,
-                "filename": filename,
-                "total_chunks": total_chunks,
-                "chunk_size": settings.CHUNK_SIZE,
-                "message": "Upload session initialized"
+                "message": f"Uploaded {success_count}/{len(results)} files successfully",
+                "total_files": len(results),
+                "success_count": success_count,
+                "failed_count": failed_count,
+                "total_size": total_size,
+                "total_size_mb": round(total_size / (1024 * 1024), 2),
+                "total_upload_time": round(total_upload_time, 2),
+                "results": results,
+                "history_ids": [r["id"] for r in saved_records]
             }
         )
     
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/chunk/upload")
-async def upload_chunk(
-    upload_id: str = Form(...),
-    chunk_number: int = Form(...),
-    total_chunks: int = Form(...),
-    chunk: UploadFile = File(...)
+@router.get("/history")
+async def get_upload_history(
+    limit: Optional[int] = 100,
+    status: Optional[str] = None,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None
 ):
     """
-    Bước 2: Upload từng chunk
-    Client gọi endpoint này nhiều lần để upload từng phần
+    Lấy lịch sử upload
+    
+    Query Parameters:
+    - limit: Số lượng records (default: 100, max: 1000)
+    - status: Filter theo status (success/failed)
+    - from_date: Filter từ ngày (ISO format: 2024-01-01T00:00:00)
+    - to_date: Filter đến ngày (ISO format: 2024-12-31T23:59:59)
     """
     try:
-        # Đọc dữ liệu chunk
-        chunk_data = await chunk.read()
+        # Giới hạn limit
+        if limit and limit > 1000:
+            limit = 1000
         
-        # Lưu chunk
-        await FileService.save_chunk(upload_id, chunk_number, chunk_data)
+        history = await history_service.get_history(
+            limit=limit,
+            status=status,
+            from_date=from_date,
+            to_date=to_date
+        )
         
         return JSONResponse(
             status_code=200,
             content={
-                "message": f"Chunk {chunk_number + 1}/{total_chunks} uploaded",
-                "upload_id": upload_id,
-                "chunk_number": chunk_number,
-                "chunk_size": len(chunk_data)
+                "total": len(history),
+                "history": history
             }
         )
     
@@ -127,68 +308,62 @@ async def upload_chunk(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/chunk/complete")
-async def complete_chunked_upload(
-    upload_id: str = Form(...),
-    filename: str = Form(...),
-    total_chunks: int = Form(...)
-):
+@router.get("/stats")
+async def get_upload_stats():
     """
-    Bước 3: Hoàn thành upload - ghép các chunks
-    Client gọi endpoint này sau khi upload hết các chunks
+    Lấy thống kê upload
     """
     try:
-        # Ghép các chunks
-        final_path = await FileService.merge_chunks(
-            upload_id,
-            total_chunks,
-            filename
-        )
-        
-        # Lấy kích thước file cuối cùng
-        file_size = final_path.stat().st_size
+        stats = await history_service.get_stats()
         
         return JSONResponse(
             status_code=200,
-            content={
-                "message": "File uploaded successfully",
-                "upload_id": upload_id,
-                "filename": filename,
-                "final_path": str(final_path),
-                "size": file_size,
-                "size_mb": round(file_size / (1024 * 1024), 2)
-            }
+            content=stats
         )
     
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/status/{upload_id}")
-async def get_upload_status(upload_id: str):
+@router.delete("/history")
+async def clear_upload_history():
     """
-    Kiểm tra trạng thái upload
+    Xóa toàn bộ lịch sử upload
     """
     try:
-        chunk_dir = settings.TEMP_DIR / upload_id
+        success = await history_service.clear_history()
         
-        if not chunk_dir.exists():
+        if success:
             return JSONResponse(
-                status_code=404,
-                content={"message": "Upload session not found"}
+                status_code=200,
+                content={
+                    "message": "Upload history cleared successfully"
+                }
             )
+        else:
+            raise HTTPException(status_code=500, detail="Failed to clear history")
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.delete("/history/{record_id}")
+async def delete_history_record(record_id: str):
+    """
+    Xóa một record lịch sử cụ thể
+    """
+    try:
+        success = await history_service.delete_record(record_id)
         
-        # Đếm số chunks đã upload
-        uploaded_chunks = len(list(chunk_dir.glob("chunk_*")))
-        
-        return JSONResponse(
-            status_code=200,
-            content={
-                "upload_id": upload_id,
-                "uploaded_chunks": uploaded_chunks,
-                "status": "in_progress"
-            }
-        )
+        if success:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "message": "History record deleted successfully"
+                }
+            )
+        else:
+            raise HTTPException(status_code=404, detail="Record not found")
     
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

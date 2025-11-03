@@ -1,16 +1,11 @@
 /**
  * File Upload Handler
- * Xử lý logic upload file với chunking support
+ * Upload đơn giản, backend tự xử lý chunking
  */
 
 class FileUploader {
     constructor() {
-        // Sử dụng config thay vì hardcode URL
         this.apiUrl = window.AppConfig.getApiUrl();
-        this.chunkSize = 1024 * 1024; // 1MB
-        this.uploadQueue = [];
-        this.isUploading = false;
-        this.currentUpload = null;
         this.stats = {
             totalUploads: 0,
             successUploads: 0,
@@ -22,24 +17,95 @@ class FileUploader {
     }
 
     /**
-     * Upload file đơn giản (cho file nhỏ)
+     * Upload single file
      */
-    async simpleUpload(file, onProgress) {
+    async uploadSingle(file, onProgress) {
         const formData = new FormData();
         formData.append('file', file);
 
         return new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
+            const startTime = Date.now();
 
             xhr.upload.addEventListener('progress', (e) => {
                 if (e.lengthComputable) {
                     const percent = Math.round((e.loaded / e.total) * 100);
-                    const speed = this.calculateSpeed(e.loaded, e.timeStamp);
+                    const elapsed = (Date.now() - startTime) / 1000;
+                    const speed = e.loaded / elapsed;
+                    const remaining = e.total - e.loaded;
+                    const eta = remaining / speed;
+
                     onProgress({
                         percent,
                         loaded: e.loaded,
                         total: e.total,
-                        speed
+                        speed,
+                        eta
+                    });
+                }
+            });
+
+            xhr.addEventListener('load', () => {
+                if (xhr.status === 200) {
+                    try {
+                        const response = JSON.parse(xhr.responseText);
+                        if (response.success) {
+                            resolve(response);
+                        } else {
+                            reject(new Error(response.message || 'Upload failed'));
+                        }
+                    } catch (e) {
+                        reject(new Error('Invalid response format'));
+                    }
+                } else {
+                    try {
+                        const error = JSON.parse(xhr.responseText);
+                        reject(new Error(error.detail || `Upload failed: ${xhr.statusText}`));
+                    } catch (e) {
+                        reject(new Error(`Upload failed: ${xhr.statusText}`));
+                    }
+                }
+            });
+
+            xhr.addEventListener('error', () => {
+                reject(new Error('Network error occurred'));
+            });
+
+            xhr.open('POST', window.AppConfig.getEndpoint('upload/single'));
+            xhr.send(formData);
+        });
+    }
+
+    /**
+     * Upload multiple files
+     */
+    async uploadMultiple(files, onProgress) {
+        const formData = new FormData();
+        
+        // Thêm tất cả files vào FormData
+        files.forEach(file => {
+            formData.append('files', file);
+        });
+
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            const startTime = Date.now();
+            let totalSize = files.reduce((sum, file) => sum + file.size, 0);
+
+            xhr.upload.addEventListener('progress', (e) => {
+                if (e.lengthComputable) {
+                    const percent = Math.round((e.loaded / e.total) * 100);
+                    const elapsed = (Date.now() - startTime) / 1000;
+                    const speed = e.loaded / elapsed;
+                    const remaining = e.total - e.loaded;
+                    const eta = remaining / speed;
+
+                    onProgress({
+                        percent,
+                        loaded: e.loaded,
+                        total: e.total,
+                        speed,
+                        eta
                     });
                 }
             });
@@ -53,7 +119,12 @@ class FileUploader {
                         reject(new Error('Invalid response format'));
                     }
                 } else {
-                    reject(new Error(`Upload failed: ${xhr.statusText}`));
+                    try {
+                        const error = JSON.parse(xhr.responseText);
+                        reject(new Error(error.detail || `Upload failed: ${xhr.statusText}`));
+                    } catch (e) {
+                        reject(new Error(`Upload failed: ${xhr.statusText}`));
+                    }
                 }
             });
 
@@ -61,167 +132,29 @@ class FileUploader {
                 reject(new Error('Network error occurred'));
             });
 
-            // Sử dụng config để get endpoint
-            xhr.open('POST', window.AppConfig.getEndpoint('upload/simple'));
+            xhr.open('POST', window.AppConfig.getEndpoint('upload/multiple'));
             xhr.send(formData);
         });
     }
 
     /**
-     * Upload file theo chunks (cho file lớn)
+     * Main upload method
      */
-    async chunkedUpload(file, onProgress) {
-        const fileSize = file.size;
-        const totalChunks = Math.ceil(fileSize / this.chunkSize);
-        const startTime = Date.now();
-
-        try {
-            // Step 1: Initialize upload
-            const initResponse = await fetch(window.AppConfig.getEndpoint('upload/chunk/init'), {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                },
-                body: new URLSearchParams({
-                    filename: file.name,
-                    total_size: fileSize,
-                    total_chunks: totalChunks
-                })
-            });
-
-            if (!initResponse.ok) {
-                throw new Error('Failed to initialize upload');
-            }
-
-            const initData = await initResponse.json();
-            const uploadId = initData.upload_id;
-
-            // Step 2: Upload chunks
-            for (let i = 0; i < totalChunks; i++) {
-                const start = i * this.chunkSize;
-                const end = Math.min(start + this.chunkSize, fileSize);
-                const chunk = file.slice(start, end);
-
-                const formData = new FormData();
-                formData.append('upload_id', uploadId);
-                formData.append('chunk_number', i);
-                formData.append('total_chunks', totalChunks);
-                formData.append('chunk', chunk);
-
-                const uploadResponse = await fetch(window.AppConfig.getEndpoint('upload/chunk/upload'), {
-                    method: 'POST',
-                    body: formData
-                });
-
-                if (!uploadResponse.ok) {
-                    throw new Error(`Failed to upload chunk ${i + 1}`);
-                }
-
-                // Calculate progress
-                const percent = Math.round(((i + 1) / totalChunks) * 100);
-                const loaded = end;
-                const elapsed = (Date.now() - startTime) / 1000; // seconds
-                const speed = loaded / elapsed; // bytes per second
-                const remaining = fileSize - loaded;
-                const eta = remaining / speed; // seconds
-
-                onProgress({
-                    percent,
-                    loaded,
-                    total: fileSize,
-                    speed,
-                    eta,
-                    chunk: i + 1,
-                    totalChunks
-                });
-            }
-
-            // Step 3: Complete upload
-            const completeResponse = await fetch(window.AppConfig.getEndpoint('upload/chunk/complete'), {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                },
-                body: new URLSearchParams({
-                    upload_id: uploadId,
-                    filename: file.name,
-                    total_chunks: totalChunks
-                })
-            });
-
-            if (!completeResponse.ok) {
-                throw new Error('Failed to complete upload');
-            }
-
-            const completeData = await completeResponse.json();
-            return completeData;
-
-        } catch (error) {
-            throw error;
+    async upload(files, onProgress) {
+        if (!Array.isArray(files)) {
+            files = [files];
         }
-    }
 
-    // ... (các methods còn lại giữ nguyên)
-    
-    async upload(file, onProgress) {
-        const fileSizeMB = file.size / (1024 * 1024);
-        
-        if (fileSizeMB < 50) {
-            return await this.simpleUpload(file, onProgress);
+        if (files.length === 1) {
+            return await this.uploadSingle(files[0], onProgress);
         } else {
-            return await this.chunkedUpload(file, onProgress);
+            return await this.uploadMultiple(files, onProgress);
         }
     }
 
-    async uploadMultiple(files, onFileProgress, onComplete) {
-        const results = [];
-        
-        for (let i = 0; i < files.length; i++) {
-            const file = files[i];
-            
-            try {
-                const result = await this.upload(file, (progress) => {
-                    onFileProgress(file, i, progress);
-                });
-                
-                results.push({
-                    file: file.name,
-                    success: true,
-                    result
-                });
-                
-                this.updateStats(true, file.size, progress.speed);
-                
-            } catch (error) {
-                results.push({
-                    file: file.name,
-                    success: false,
-                    error: error.message
-                });
-                
-                this.updateStats(false, 0, 0);
-            }
-        }
-        
-        onComplete(results);
-    }
-
-    calculateSpeed(loaded, timestamp) {
-        if (!this.lastLoaded) {
-            this.lastLoaded = 0;
-            this.lastTimestamp = timestamp;
-        }
-
-        const timeDiff = (timestamp - this.lastTimestamp) / 1000;
-        const loadedDiff = loaded - this.lastLoaded;
-
-        this.lastLoaded = loaded;
-        this.lastTimestamp = timestamp;
-
-        if (timeDiff === 0) return 0;
-        return loadedDiff / timeDiff;
-    }
-
+    /**
+     * Format bytes to human readable
+     */
     formatBytes(bytes, decimals = 2) {
         if (bytes === 0) return '0 Bytes';
 
@@ -234,10 +167,16 @@ class FileUploader {
         return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
     }
 
+    /**
+     * Format speed
+     */
     formatSpeed(bytesPerSecond) {
         return this.formatBytes(bytesPerSecond) + '/s';
     }
 
+    /**
+     * Format time
+     */
     formatTime(seconds) {
         if (seconds < 60) {
             return Math.round(seconds) + 's';
@@ -252,6 +191,9 @@ class FileUploader {
         }
     }
 
+    /**
+     * Update statistics
+     */
     updateStats(success, fileSize, speed) {
         this.stats.totalUploads++;
         if (success) {
@@ -263,12 +205,18 @@ class FileUploader {
         }
     }
 
+    /**
+     * Get average speed
+     */
     getAverageSpeed() {
         if (this.stats.speeds.length === 0) return 0;
         const sum = this.stats.speeds.reduce((a, b) => a + b, 0);
         return sum / this.stats.speeds.length;
     }
 
+    /**
+     * Get statistics
+     */
     getStats() {
         return {
             totalUploads: this.stats.totalUploads,
@@ -279,8 +227,36 @@ class FileUploader {
         };
     }
 
+    /**
+     * Validate file
+     */
     validateFile(file, maxSize = 500 * 1024 * 1024) {
-        const allowedExtensions = ['.pdf', '.jpg', '.jpeg', '.png', '.mp4', '.zip', '.doc', '.docx'];
+        const allowedExtensions = [
+            ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+            ".odt", ".ods", ".odp", ".rtf", ".tex", ".txt", ".md",
+            
+            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".svg", ".webp",
+            ".ico", ".tiff", ".tif", ".psd", ".ai", ".eps",
+            
+            ".mp4", ".avi", ".mov", ".wmv", ".flv", ".mkv", ".webm",
+            ".m4v", ".mpg", ".mpeg", ".3gp", ".f4v",
+            
+            ".mp3", ".wav", ".flac", ".aac", ".ogg", ".wma", ".m4a",
+            ".opus", ".ape", ".alac",
+            
+            ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+            ".iso", ".dmg",
+            
+            ".json", ".xml", ".yaml", ".yml", ".csv", ".sql",
+            ".html", ".htm", ".css", ".js", ".ts", ".jsx", ".tsx",
+            ".py", ".java", ".cpp", ".c", ".h", ".go", ".rs", ".rb",
+            ".php", ".swift", ".kt", ".scala", ".r", ".m", ".sh",
+            
+            ".apk", ".ipa", ".deb", ".rpm",
+            ".torrent",
+            ".stl", ".obj", ".fbx",
+            ".ttf", ".otf", ".woff", ".woff2"
+        ];
         const fileName = file.name.toLowerCase();
         const fileExtension = fileName.substring(fileName.lastIndexOf('.'));
 

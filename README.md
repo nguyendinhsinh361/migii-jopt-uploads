@@ -1,184 +1,254 @@
-# File Upload Service - FastAPI
+# 🔄 Hướng Dẫn Cập Nhật API Upload
 
-Hệ thống upload file lớn (lên tới 500MB) với FastAPI, hỗ trợ chunked upload.
+## 📝 Tổng Quan Thay Đổi
 
-## 🚀 Cài đặt
+### API Cũ (5 endpoints):
+- ❌ POST `/upload/simple` - Upload file nhỏ
+- ❌ POST `/upload/chunk/init` - Khởi tạo chunked upload
+- ❌ POST `/upload/chunk/upload` - Upload chunk
+- ❌ POST `/upload/chunk/complete` - Hoàn thành chunked upload
+- ❌ GET `/upload/status/{upload_id}` - Kiểm tra trạng thái
 
-### 1. Cài đặt Poetry (nếu chưa có)
+### API Mới (2 endpoints):
+- ✅ POST `/upload/single` - Upload 1 file (tự động xử lý chunking nếu cần)
+- ✅ POST `/upload/multiple` - Upload nhiều files (tự động xử lý chunking cho từng file)
+
+## 🚀 Cách Cập Nhật
+
+### Bước 1: Thay thế file backend
+
+Copy file `upload.py` vào thư mục `app/routers/`:
+```bash
+cp upload.py app/routers/upload.py
+```
+
+### Bước 2: Thay thế file frontend
+
+Copy 2 files JavaScript vào thư mục `frontend/js/`:
+```bash
+cp upload.js frontend/js/upload.js
+cp app.js frontend/js/app.js
+```
+
+### Bước 3: Khởi động lại server
+
 ```bash
 curl -sSL https://install.python-poetry.org | python3 -
-```
-
-### 2. Clone project và cài đặt dependencies
-```bash
-# Di chuyển vào thư mục project
-cd migii-jopt-uploads
-
-# Cài đặt dependencies
-poetry install
-
-# Hoặc dùng pip (nếu không dùng Poetry)
-pip install fastapi uvicorn python-multipart aiofiles pydantic pydantic-settings
-```
-
-## 📂 Cấu trúc thư mục
-```
-migii-jopt-uploads/
-├── pyproject.toml
-├── README.md
-├── test_upload_client.py
-├── static/
-│   └── upload.html
-├── app/
-│   ├── __init__.py
-│   ├── main.py
-│   ├── config.py
-│   ├── routers/
-│   │   ├── __init__.py
-│   │   └── upload.py
-│   └── services/
-│       ├── __init__.py
-│       └── file_service.py
-└── uploads/
-    ├── temp/
-    └── complete/
-```
-
-## 🏃 Chạy server
-
-### Với Poetry:
-```bash
+# Nếu đang chạy server, dừng lại (Ctrl+C)
+# Sau đó khởi động lại
 poetry run python -m app.main
 ```
 
-### Với Python trực tiếp:
-```bash
-python -m app.main
+## 📋 Chi Tiết API Mới
+
+### 1. Upload Single File
+
+**Endpoint:** `POST /upload/single`
+
+**Content-Type:** `multipart/form-data`
+
+**Parameters:**
+- `file` (File, required): File cần upload
+- `description` (String, optional): Mô tả file
+
+**Response Success:**
+```json
+{
+  "success": true,
+  "message": "File uploaded successfully",
+  "filename": "example.pdf",
+  "size": 1024000,
+  "size_mb": 0.98,
+  "path": "/path/to/file",
+  "description": "Optional description"
+}
 ```
 
-### Với Uvicorn:
-```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+**Response Error:**
+```json
+{
+  "detail": "Error message"
+}
 ```
 
-Server sẽ chạy tại: `http://localhost:8000`
+### 2. Upload Multiple Files
 
-## 📝 API Endpoints
+**Endpoint:** `POST /upload/multiple`
 
-### 1. Simple Upload (file nhỏ < 50MB)
-```bash
-POST /upload/simple
-Content-Type: multipart/form-data
+**Content-Type:** `multipart/form-data`
 
-Fields:
-- file: File to upload
-- description: (Optional) File description
+**Parameters:**
+- `files` (File[], required): Array của các files cần upload
+
+**Response Success:**
+```json
+{
+  "message": "Uploaded 3/5 files successfully",
+  "total_files": 5,
+  "success_count": 3,
+  "failed_count": 2,
+  "total_size": 5242880,
+  "total_size_mb": 5.00,
+  "results": [
+    {
+      "filename": "file1.pdf",
+      "success": true,
+      "size": 1048576,
+      "size_mb": 1.00,
+      "path": "/path/to/file1"
+    },
+    {
+      "filename": "file2.pdf",
+      "success": false,
+      "error": "File too large"
+    }
+  ]
+}
 ```
 
-### 2. Chunked Upload (file lớn)
+## 🎯 Ưu Điểm Của API Mới
 
-**Step 1: Initialize**
-```bash
-POST /upload/chunk/init
-Content-Type: application/x-www-form-urlencoded
+### 1. **Đơn Giản Hơn**
+- Giảm từ 5 endpoints xuống còn 2
+- Client không cần quản lý chunking logic
+- Code frontend gọn gàng hơn
 
-Fields:
-- filename: Original filename
-- total_size: Total file size in bytes
-- total_chunks: Number of chunks
-```
+### 2. **Tự Động Xử Lý**
+- Backend tự động detect file lớn
+- Tự động chunking nếu cần
+- Client chỉ cần upload như bình thường
 
-**Step 2: Upload chunks**
-```bash
-POST /upload/chunk/upload
-Content-Type: multipart/form-data
+### 3. **Dễ Bảo Trì**
+- Logic tập trung ở backend
+- Dễ dàng thay đổi CHUNK_SIZE
+- Dễ dàng thêm features mới
 
-Fields:
-- upload_id: ID from init step
-- chunk_number: Current chunk number (0-indexed)
-- total_chunks: Total number of chunks
-- chunk: Chunk data
-```
+### 4. **Tương Thích Tốt**
+- Hoạt động với mọi HTTP client
+- Không cần JavaScript đặc biệt
+- Support progress tracking
 
-**Step 3: Complete upload**
-```bash
-POST /upload/chunk/complete
-Content-Type: application/x-www-form-urlencoded
+## 🔧 Cấu Hình
 
-Fields:
-- upload_id: Upload session ID
-- filename: Original filename
-- total_chunks: Total chunks
-```
+Các cấu hình trong `app/config.py` vẫn giữ nguyên:
 
-### 3. Check upload status
-```bash
-GET /upload/status/{upload_id}
-```
-
-## 🧪 Test với Python Client
-```bash
-# Tạo file test
-echo "Hello World" > small_test.txt
-
-# Chạy test client
-python test_upload_client.py
-```
-
-## 🌐 Test với Web Interface
-
-1. Mở file `static/upload.html` trong trình duyệt
-2. Hoặc serve qua HTTP server:
-```bash
-cd static
-python -m http.server 8080
-```
-
-Sau đó truy cập: `http://localhost:8080/upload.html`
-
-## ⚙️ Cấu hình
-
-Chỉnh sửa trong `app/config.py`:
 ```python
 MAX_FILE_SIZE = 500 * 1024 * 1024  # 500MB
-CHUNK_SIZE = 1024 * 1024  # 1MB
-ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".mp4", ".zip"}
+CHUNK_SIZE = 1024 * 1024  # 1MB (chỉ dùng internal)
+ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".mp4", ".zip", ".doc", ".docx"}
 ```
 
-## 🔧 Troubleshooting
+## 📊 Flow Mới
 
-### Lỗi "Module not found"
+### Single File Upload:
+```
+Client                           Server
+  |                                 |
+  |---> POST /upload/single ------->|
+  |     (file data)                 |
+  |                                 |
+  |                          [Auto handle]
+  |                          [chunking if needed]
+  |                                 |
+  |<---- 200 OK (result) -----------|
+```
+
+### Multiple Files Upload:
+```
+Client                           Server
+  |                                 |
+  |---> POST /upload/multiple ----->|
+  |     (files array)               |
+  |                                 |
+  |                        [Process each file]
+  |                        [Auto chunking]
+  |                                 |
+  |<---- 200 OK (results) ----------|
+```
+
+## 🧪 Testing
+
+### Test Single Upload:
 ```bash
+curl -X POST http://localhost:8000/upload/single \
+  -F "file=@test.pdf" \
+  -F "description=Test file"
+```
+
+### Test Multiple Upload:
+```bash
+curl -X POST http://localhost:8000/upload/multiple \
+  -F "files=@test1.pdf" \
+  -F "files=@test2.jpg" \
+  -F "files=@test3.png"
+```
+
+## ⚠️ Breaking Changes
+
+### Client Code Cần Thay Đổi:
+
+**Cũ:**
+```javascript
+// Phải tự xử lý chunking
+await initChunkedUpload();
+for (let chunk of chunks) {
+  await uploadChunk(chunk);
+}
+await completeUpload();
+```
+
+**Mới:**
+```javascript
+// Chỉ cần upload đơn giản
+await uploader.upload(files, onProgress);
+```
+
+## 📚 API Documentation
+
+Sau khi cập nhật, truy cập:
+- Swagger UI: http://localhost:8000/docs
+- ReDoc: http://localhost:8000/redoc
+
+## 🐛 Troubleshooting
+
+### 1. Import Error
+```bash
+# Chạy lại poetry install
 poetry install
-# hoặc
-pip install -r requirements.txt
 ```
 
-### Lỗi CORS
-Kiểm tra trong `app/main.py`, đảm bảo CORS đã được cấu hình đúng.
-
-### File quá lớn
-Tăng timeout cho Nginx/Apache nếu deploy production:
-```nginx
-client_max_body_size 500M;
-proxy_read_timeout 300s;
+### 2. File Not Found
+```bash
+# Kiểm tra cấu trúc thư mục
+ls -la app/routers/
+ls -la frontend/js/
 ```
 
-## 📊 Performance
+### 3. CORS Error
+```bash
+# Kiểm tra CORS trong app/main.py
+# Đảm bảo CORS được cấu hình đúng
+```
 
-- **Simple upload**: Tốt cho file < 50MB
-- **Chunked upload**: Tối ưu cho file lớn, có thể resume
-- **Chunk size**: 1MB (có thể tùy chỉnh)
-- **Max file size**: 500MB (có thể tăng)
+## 📞 Support
 
-## 🔒 Security Tips
+Nếu gặp vấn đề, kiểm tra:
+1. Log server: `tail -f logs/app.log`
+2. Browser console: F12 > Console
+3. Network tab: F12 > Network
 
-1. Validate file extensions
-2. Scan virus cho file upload
-3. Giới hạn rate limiting
-4. Authentication/Authorization
-5. Không lưu file với tên gốc
+## ✅ Checklist Cập Nhật
 
-## 📄 License
+- [ ] Backup code cũ
+- [ ] Copy file `upload.py` vào `app/routers/`
+- [ ] Copy file `upload.js` vào `frontend/js/`
+- [ ] Copy file `app.js` vào `frontend/js/`
+- [ ] Khởi động lại server
+- [ ] Test single upload
+- [ ] Test multiple upload
+- [ ] Kiểm tra UI hoạt động bình thường
+- [ ] Update API documentation nếu cần
 
-MIT License
+## 🎉 Hoàn Thành!
+
+API của bạn đã được cập nhật thành công! Giờ đây việc upload file đơn giản và dễ dàng hơn rất nhiều.
